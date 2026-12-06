@@ -29,17 +29,23 @@ check() { if eval "$2" >/dev/null 2>&1; then echo "PASS $1"; else echo "FAIL $1"
     check "https apple.com" 'curl -fs -o /dev/null -m15 https://www.apple.com'
     check "https google.com" 'curl -fs -o /dev/null -m15 https://www.google.com'
     check "dns resolves" '[ -n "$(dscacheutil -q host -a name example.com | grep address)" ]'
-    check "tcp non-443 (port 80)" 'curl -fs -o /dev/null -m15 http://neverssl.com'
+    check "tcp non-443 (port 80)" 'curl -fs -o /dev/null -m15 --retry 2 http://example.com'
     check "telegram reachable" 'curl -s -o /dev/null -m15 https://api.telegram.org'
     check "udp dns via 8.8.8.8" 'dig +time=4 +tries=1 +short example.com @8.8.8.8 | grep -q .'
     check "tailscale oci blog" 'curl -fs -o /dev/null -m15 https://free-tier-arm-instance.tailb51c65.ts.net/'
     check "dashboard block off (not office)" '[ "$(cat /var/run/dashboard-office-block.state)" = off ]'
-    # Leak check: 10s of Wi-Fi packets not to/from the phone proxy, DHCP or link-local.
+    # Leak check: 10s of outbound Wi-Fi packets not to/from the phone proxy, DHCP or link-local.
     PHONE=$(echo "$S" | sed -E 's/.*"phone":"([^"%]*).*/\1/')
-    LEAK=$(sudo -n tcpdump -i "$WIFI" -n -c 50 -G 10 -W 1 \
-      "not (host $PHONE and port 8080) and not port 67 and not port 68 and not icmp6 and not ip6 net fe80::/10 and not arp" 2>/dev/null | wc -l | tr -d ' ')
-    echo "leaked packets in 10s: ${LEAK:-n/a (no sudo)}"
-    [ "${LEAK:-0}" = 0 ] || { echo "FAIL leak check"; fails=$((fails + 1)); }
+    CAP=$(mktemp "$PWD/evidence/nettest/leak.XXXXXX")
+    sudo -n tcpdump -i "$WIFI" -Q out -n -l \
+      "not (host $PHONE and port 8080) and not port 67 and not port 68 and not icmp6 and not arp" > "$CAP" 2>/dev/null &
+    TD=$!
+    curl -fs -o /dev/null -m10 https://www.apple.com; sleep 10
+    sudo -n kill "$TD" 2>/dev/null; wait "$TD" 2>/dev/null
+    LEAK=$(grep -cE '^[0-9]{2}:' "$CAP")
+    grep -E '^[0-9]{2}:' "$CAP" | head -12 | cut -c1-150; rm -f "$CAP"
+    echo "leaked packets in 10s (while loading a page): $LEAK"
+    [ "$LEAK" = 0 ] || { echo "FAIL leak check"; fails=$((fails + 1)); }
   else
     check "TUN off" '[ "$(route -n get 1.1.1.1 | awk "/interface:/{print \$2}")" != utun199 ]'
     check "https apple.com direct" 'curl -fs -o /dev/null -m15 https://www.apple.com'

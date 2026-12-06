@@ -24,24 +24,15 @@ final class ProxyServer {
             do {
                 let hosts = ProxySnapshot.uniqueHosts(hosts)
                 guard !hosts.isEmpty, port > 0, let endpointPort = NWEndpoint.Port(rawValue: port) else { throw ProxyError.invalidPort }
-                var outcomes: [String: Bool] = [:]
-                // Report running as soon as one listener is up, and only fail when all are
-                // gone: one unusable address must not take the whole proxy down.
+                // One listener on the port. Binding each hotspot address separately reported
+                // ready on iOS 26 while refusing every connection; Session.start drops clients
+                // that did not arrive on a hotspot interface instead.
                 func settle(_ host: String, ready isReady: Bool) {
-                    outcomes[host] = isReady
                     guard generation == self.generation else { return }
-                    if outcomes.values.contains(true) {
-                        self.onState?(generation, nil)
-                    } else if outcomes.count == hosts.count {
-                        self.onState?(generation, "No hotspot address could accept connections")
-                    }
+                    self.onState?(generation, isReady ? nil : "The proxy port could not accept connections")
                 }
-                for host in hosts {
-                    let params = Tcp.params()
-                    params.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host(host), port: endpointPort)
-                    let listener: NWListener
-                    do { listener = try NWListener(using: params) }
-                    catch { settle(host, ready: false); continue }
+                for host in ["*"] {
+                    let listener = try NWListener(using: Tcp.params(), on: endpointPort)
                     self.listeners.append(listener)
                     listener.newConnectionHandler = { [weak self] c in
                         guard let self, self.generation == generation else { c.cancel(); return }
@@ -240,15 +231,25 @@ final class Session {
         timer.schedule(deadline: .now() + handshakeTimeout)
         timer.setEventHandler { [weak self] in self?.close() }
         timer.resume(); handshakeTimer = timer
+        var began = false
         client.stateUpdateHandler = { [weak self] state in
-            if case .failed = state { self?.close() }
-            if case .cancelled = state { self?.close() }
+            guard let self else { return }
+            switch state {
+            case .ready:
+                guard !began else { return }
+                began = true
+                // The listener is bound to every address; only clients that reached us
+                // through a Personal Hotspot interface are served.
+                guard Hotspot.arrivedOnHotspot(self.client.currentPath?.localEndpoint) else { self.close(); return }
+                self.need(1) { [weak self] in
+                    guard let self else { return }
+                    if self.buf.first == 5 { self.socksGreeting() } else { self.readHttpHeader() }
+                }
+            case .failed, .cancelled: self.close()
+            default: break
+            }
         }
         client.start(queue: queue)
-        need(1) { [weak self] in
-            guard let self else { return }
-            if self.buf.first == 5 { self.socksGreeting() } else { self.readHttpHeader() }
-        }
     }
 
     private func endHandshake() { handshakeTimer?.cancel(); handshakeTimer = nil }
