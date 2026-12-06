@@ -1,184 +1,184 @@
 import Foundation
 import Network
 
-/// SOCKS5 UDP ASSOCIATE relay, listening on a UDP socket with the same port number as TCP.
-/// One destination NWConnection per client flow; flows idle for 60s are reaped (low power).
-/// Only clients with a live, authenticated UDP ASSOCIATE control connection (`isAllowed`) are relayed.
+/// One relay per TCP UDP ASSOCIATE. It is never reachable without a live control session.
+/// All state, including stop(), is accessed on the owning Session's serial queue.
 final class UdpRelay {
     private let queue: DispatchQueue
+    private let local: NWEndpoint.Host
+    private let peer: NWEndpoint.Host
+    private var clientPort: UInt16
     private var listener: NWListener?
-    private var flows: [ObjectIdentifier: Flow] = [:]
+    private var inbound: NWConnection?
+    private var outs: [Data: NWConnection] = [:]
+    private var ready: Set<Data> = []
+    private var pending: [Data: [Data]] = [:]
+    private var activity = DestinationActivity<Data>()
+    private var timer: DispatchSourceTimer?
+    private var completion: ((Data?) -> Void)?
+    private var stopped = false
+    private var pendingSends = 0
     var onBytes: ((Int) -> Void)?
-    var isAllowed: ((NWEndpoint.Host) -> Bool)?
-    static let maxFlows = 64
+    var onFailure: (() -> Void)?
 
-    init(queue: DispatchQueue) { self.queue = queue }
-
-    func start(port: UInt16) {
-        stop()
-        let p = NWParameters.udp
-        p.allowLocalEndpointReuse = true
-        guard let l = try? NWListener(using: p, on: NWEndpoint.Port(rawValue: port)!) else { return }
-        l.newConnectionHandler = { [weak self] c in self?.accept(c) }
-        l.start(queue: queue)
-        listener = l
+    init(queue: DispatchQueue, local: NWEndpoint.Host, peer: NWEndpoint.Host, clientPort: UInt16) {
+        self.queue = queue; self.local = local; self.peer = peer; self.clientPort = clientPort
     }
+
+    func start(_ completion: @escaping (Data?) -> Void) {
+        self.completion = completion
+        do {
+            let params = NWParameters.udp
+            params.requiredLocalEndpoint = .hostPort(host: local, port: .any)
+            let listener = try NWListener(using: params)
+            self.listener = listener
+            listener.newConnectionHandler = { [weak self] connection in
+                guard let self, !self.stopped else { connection.cancel(); return }
+                self.accept(connection)
+            }
+            listener.stateUpdateHandler = { [weak self] state in
+                guard let self, !self.stopped else { return }
+                switch state {
+                case .ready:
+                    guard let port = listener.port?.rawValue else { self.failed(); return }
+                    let response: Data?
+                    switch self.local {
+                    case .ipv4(let address): response = ProxyProtocol.boundReply(type: 1, bytes: address.rawValue, port: port)
+                    case .ipv6(let address): response = ProxyProtocol.boundReply(type: 4, bytes: address.rawValue, port: port)
+                    default: response = nil
+                    }
+                    guard let response else { self.failed(); return }
+                    let callback = self.completion; self.completion = nil; callback?(response)
+                case .failed, .waiting: self.failed()
+                default: break
+                }
+            }
+            listener.start(queue: queue)
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.schedule(deadline: .now() + 15, repeating: 15, leeway: .seconds(2))
+            timer.setEventHandler { [weak self] in self?.reap() }
+            timer.resume(); self.timer = timer
+        } catch { failed() }
+    }
+
+    private func failed() {
+        let callback = completion
+        completion = nil
+        stop()
+        if let callback { callback(nil) } else { onFailure?() }
+    }
+
+    private func accept(_ connection: NWConnection) {
+        guard inbound == nil, case .hostPort(let host, let port) = connection.endpoint,
+              Tcp.sameHost(host, peer), clientPort == 0 || clientPort == port.rawValue else { connection.cancel(); return }
+        clientPort = port.rawValue // An unspecified port is pinned to the first datagram from the TCP peer.
+        inbound = connection
+        connection.stateUpdateHandler = { [weak self, weak connection] state in
+            guard let self, let connection, self.inbound === connection else { return }
+            switch state {
+            case .failed, .cancelled:
+                self.clearDestinations()
+                self.inbound = nil
+                connection.stateUpdateHandler = nil
+                connection.cancel()
+            default: break
+            }
+        }
+        connection.start(queue: queue)
+        receive(connection)
+    }
+
+    private func receive(_ connection: NWConnection) {
+        connection.receiveMessage { [weak self, weak connection] data, _, _, error in
+            guard let self, !self.stopped, let connection, self.inbound === connection else { return }
+            if let data { self.handle(data) }
+            if error == nil { self.receive(connection) }
+            else { self.clearDestinations(); self.inbound = nil; connection.cancel() }
+        }
+    }
+
+    private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    private func handle(_ data: Data) {
+        guard let (address, payload) = ProxyProtocol.udpPacket(data), pendingSends < 128,
+              !Destination.isForbidden(NWEndpoint.Host(address.host)) else { return }
+        reap()
+        let key = address.encoded
+        let connection: NWConnection
+        if let existing = outs[key] { connection = existing }
+        else {
+            guard activity.canInsert, let port = NWEndpoint.Port(rawValue: address.port) else { return }
+            connection = NWConnection(host: Nat64.host(address.host), port: port, using: .udp)
+            outs[key] = connection
+            connection.stateUpdateHandler = { [weak self, weak connection] state in
+                guard let self, let connection, self.outs[key] === connection else { return }
+                switch state {
+                case .ready:
+                    guard !self.ready.contains(key) else { return }
+                    guard !Destination.isForbidden(resolved: connection.currentPath?.remoteEndpoint) else { self.remove(key); return }
+                    self.ready.insert(key)
+                    let queued = self.pending.removeValue(forKey: key) ?? []
+                    queued.forEach { self.send($0, on: connection, key: key) }
+                    self.pump(connection, key: key)
+                case .failed: self.remove(key)
+                default: break
+                }
+            }
+            connection.start(queue: queue)
+        }
+        activity.touch(key, now: now)
+        pendingSends += 1
+        if ready.contains(key) { send(payload, on: connection, key: key) }
+        else { pending[key, default: []].append(payload) }
+        onBytes?(payload.count)
+    }
+
+    private func send(_ payload: Data, on connection: NWConnection, key: Data) {
+        connection.send(content: payload, completion: .contentProcessed { [weak self, weak connection] error in
+            guard let self else { return }
+            self.pendingSends -= 1
+            if error != nil, let connection, self.outs[key] === connection { self.remove(key) }
+        })
+    }
+
+    private func pump(_ connection: NWConnection, key: Data) {
+        connection.receiveMessage { [weak self, weak connection] data, _, _, error in
+            guard let self, !self.stopped, let connection, self.outs[key] === connection else { return }
+            if error != nil { self.remove(key); return }
+            guard let inbound = self.inbound else { self.remove(key); return }
+            if let data {
+                self.activity.touch(key, now: self.now)
+                self.onBytes?(data.count)
+                // One pending reply per destination: do not accumulate an unbounded send queue.
+                inbound.send(content: Data([0, 0, 0]) + key + data, completion: .contentProcessed { [weak self, weak connection] error in
+                    guard let self, !self.stopped, let connection, self.outs[key] === connection else { return }
+                    if error != nil { self.remove(key) } else { self.pump(connection, key: key) }
+                })
+            } else { self.pump(connection, key: key) }
+        }
+    }
+
+    private func reap() { activity.expired(now: now).forEach { remove($0) } }
+    private func remove(_ key: Data) {
+        let connection = outs.removeValue(forKey: key)
+        ready.remove(key)
+        pendingSends -= pending.removeValue(forKey: key)?.count ?? 0
+        activity.remove(key)
+        connection?.stateUpdateHandler = nil
+        connection?.cancel()
+    }
+    private func clearDestinations() { Array(outs.keys).forEach { remove($0) } }
 
     func stop() {
+        guard !stopped else { return }
+        stopped = true
+        completion = nil
+        timer?.cancel(); timer = nil
+        listener?.stateUpdateHandler = nil
+        listener?.newConnectionHandler = nil
         listener?.cancel(); listener = nil
-        flows.values.forEach { $0.close() }
-        flows.removeAll()
-    }
-
-    /// Closes every flow from `ip` once its last UDP ASSOCIATE control connection is gone.
-    func drop(_ ip: NWEndpoint.Host) {
-        flows.values.filter { $0.ip == ip }.forEach { $0.close() }
-    }
-
-    private func accept(_ c: NWConnection) {
-        guard case .hostPort(let ip, _) = c.endpoint, isAllowed?(ip) == true, flows.count < Self.maxFlows else {
-            c.cancel(); return
-        }
-        let f = Flow(inbound: c, ip: ip, queue: queue)
-        let id = ObjectIdentifier(f)
-        flows[id] = f
-        f.onBytes = { [weak self] n in self?.onBytes?(n) }
-        f.onClose = { [weak self] in self?.flows[id] = nil }
-        f.start()
-    }
-
-    final class Flow {
-        let inbound: NWConnection
-        let ip: NWEndpoint.Host
-        let queue: DispatchQueue
-        var outs: [String: Out] = [:]
-        var lastActive = Date()
-        var timer: DispatchSourceTimer?
-        var closed = false
-        var onBytes: ((Int) -> Void)?
-        var onClose: (() -> Void)?
-        static let maxDestinations = 256
-        static let maxPending = 16
-
-        /// Datagrams queue in `pending` until the resolved destination has passed `Destination` checks.
-        final class Out {
-            let conn: NWConnection
-            var ready = false
-            var pending: [Data] = []
-            init(_ conn: NWConnection) { self.conn = conn }
-        }
-
-        init(inbound: NWConnection, ip: NWEndpoint.Host, queue: DispatchQueue) { self.inbound = inbound; self.ip = ip; self.queue = queue }
-
-        func start() {
-            var began = false
-            inbound.stateUpdateHandler = { [weak self] s in
-                guard let self else { return }
-                switch s {
-                case .ready:
-                    guard !began else { return }
-                    began = true
-                    if Hotspot.arrivedOnHotspot(self.inbound.currentPath?.localEndpoint) { self.receive() } else { self.close() }
-                case .failed: self.close()
-                default: break
-                }
-            }
-            inbound.start(queue: queue)
-            let t = DispatchSource.makeTimerSource(queue: queue)
-            t.schedule(deadline: .now() + 30, repeating: 30, leeway: .seconds(10))
-            t.setEventHandler { [weak self] in
-                guard let self else { return }
-                if Date().timeIntervalSince(self.lastActive) > 60 { self.close() }
-            }
-            t.resume()
-            timer = t
-        }
-
-        private func receive() {
-            inbound.receiveMessage { [weak self] data, _, _, err in
-                guard let self, !self.closed else { return }
-                if let data { self.handle(data) }
-                if err == nil { self.receive() } else { self.close() }
-            }
-        }
-
-        /// RSV(2) FRAG(1) ATYP(1) ADDR PORT(2) DATA
-        private func handle(_ d: Data) {
-            let b = [UInt8](d)
-            guard b.count > 4, b[2] == 0 else { return }
-            var i = 4
-            let host: NWEndpoint.Host
-            switch b[3] {
-            case 1:
-                guard b.count >= i + 6 else { return }
-                host = .ipv4(IPv4Address(Data(b[i..<i + 4]))!); i += 4
-            case 4:
-                guard b.count >= i + 18 else { return }
-                host = .ipv6(IPv6Address(Data(b[i..<i + 16]))!); i += 16
-            case 3:
-                let n = Int(b[i]); guard b.count >= i + 1 + n + 2 else { return }
-                host = NWEndpoint.Host(String(decoding: b[(i + 1)..<(i + 1 + n)], as: UTF8.self)); i += 1 + n
-            default: return
-            }
-            let port = (UInt16(b[i]) << 8) | UInt16(b[i + 1]); i += 2
-            let header = Data(b[0..<i])
-            let payload = Data(b[i...])
-            lastActive = Date()
-            onBytes?(payload.count)
-            let key = header.base64EncodedString()
-            if let o = outs[key] {
-                if o.ready { o.conn.send(content: payload, completion: .idempotent) }
-                else if o.pending.count < Self.maxPending { o.pending.append(payload) }
-                return
-            }
-            guard port != 0, let p = NWEndpoint.Port(rawValue: port), !Destination.isForbidden(host),
-                  let target = Destination.dialable(host), outs.count < Self.maxDestinations else { return }
-            let o = Out(NWConnection(host: target, port: p, using: .udp))
-            o.pending.append(payload)
-            outs[key] = o
-            o.conn.stateUpdateHandler = { [weak self, weak o] s in
-                guard let self, let o else { return }
-                switch s {
-                case .ready:
-                    guard !o.ready else { return }
-                    if Destination.isForbidden(resolved: o.conn.currentPath?.remoteEndpoint) { self.drop(key); return }
-                    o.ready = true
-                    o.pending.forEach { o.conn.send(content: $0, completion: .idempotent) }
-                    o.pending.removeAll()
-                    self.pump(o.conn, header: header)
-                case .failed: self.drop(key)
-                default: break
-                }
-            }
-            o.conn.start(queue: queue)
-        }
-
-        private func drop(_ key: String) {
-            outs[key]?.conn.stateUpdateHandler = nil
-            outs[key]?.conn.cancel()
-            outs[key] = nil
-        }
-
-        private func pump(_ c: NWConnection, header: Data) {
-            c.receiveMessage { [weak self] data, _, _, err in
-                guard let self, !self.closed else { return }
-                if let data, !data.isEmpty {
-                    self.lastActive = Date()
-                    self.onBytes?(data.count)
-                    self.inbound.send(content: header + data, completion: .idempotent)
-                }
-                if err == nil { self.pump(c, header: header) }
-            }
-        }
-
-        func close() {
-            if closed { return }
-            closed = true
-            timer?.cancel()
-            outs.values.forEach { $0.conn.stateUpdateHandler = nil; $0.conn.cancel() }
-            outs.removeAll()
-            inbound.cancel()
-            onClose?()
-        }
+        inbound?.stateUpdateHandler = nil
+        inbound?.cancel(); inbound = nil
+        clearDestinations()
     }
 }

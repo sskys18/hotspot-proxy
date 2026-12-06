@@ -6,7 +6,7 @@
 
 <p align="center">
   An iOS app that lets devices on your iPhone's Personal Hotspot use <b>the iPhone's own cellular connection as a proxy</b>.<br>
-  HTTP, HTTPS (CONNECT), and SOCKS5 (TCP + UDP ASSOCIATE) on a single port.
+  HTTP, HTTPS (CONNECT), and SOCKS5 share a TCP port; UDP ASSOCIATE negotiates a separate port.
 </p>
 
 <p align="center">
@@ -46,7 +46,7 @@ Some carriers and plans classify tethered hotspot traffic separately and throttl
 - **Status hero.** A "signal ring" shows the current state: green while running, amber when the hotspot is off, grey when stopped, and red on error.
 - **One-tap start and stop**, with haptic feedback.
 - **Copy the address.** One tap copies `172.20.10.1:8080` to enter on other devices.
-- **Live stats** for active connections, data transferred, and uptime. Stats update only while the screen is visible.
+- **Live stats** for active connections, data transferred, and uptime, with a background heartbeat for shared state.
 - **Connection guides** for iPhone/iPad, macOS, Android, and Windows.
 - **Mac auto-TUN guide.** The `mac/` scripts route all system traffic through the proxy automatically.
 - **Welcome flow** that covers turning on the hotspot, local network permission, and how background keep-alive works.
@@ -64,10 +64,10 @@ Some carriers and plans classify tethered hotspot traffic separately and throttl
 
 ### Security
 
-- Only connections that arrive on the Personal Hotspot interface (`bridge*`) are accepted, for both IPv4 (`172.20.10.0/28`) and IPv6-only hotspots, and every client must authenticate (SOCKS5 username/password, HTTP `Proxy-Authorization: Basic`).
+- Listeners bind only to Personal Hotspot addresses (`ap*` or `bridge*`), and every client must authenticate (SOCKS5 username/password, HTTP `Proxy-Authorization: Basic`).
 - The proxy refuses to reach any of the iPhone's own addresses, loopback, link-local and multicast, checked again on the resolved address.
 - UDP is relayed only while the client holds an authenticated SOCKS5 UDP ASSOCIATE connection.
-- Clients get 10 seconds to authenticate; sessions and UDP flows are capped.
+- Clients get 15 seconds to complete the handshake; sessions and UDP flows are capped.
 - `GET /hotspot-proxy/identify?n=<hex>` returns `HMAC-SHA256(password, "hotspot-proxy-identify:" + n)` without authentication, so the Mac can prove it reached its own phone before sending credentials.
 
 ### Mac: system-wide automatic proxy (optional)
@@ -85,9 +85,13 @@ sudo bash mac/install-tailscale.sh   # (optional) run Tailscale as a CLI daemon
 
 Each run writes its result to `/var/run/hotspot-tun.json` (readable by any user), for example `{"state":"proxied","phone":"172.20.10.1","updated":1700000000}`. `state` is `proxied`, `upstream-failed` (on the hotspot, but the phone app cannot reach the internet; the Mac is offline until it recovers), `route-failed` (the tunnel could not take traffic; offline, retried after rejoining), or `off`. An `updated` older than about two minutes means the watcher has stopped. DockAwake shows this in its Network card.
 
+The kill switch is active only while the identity endpoint can be verified. If the proxy stops answering, the watcher can no longer identify the hotspot and removes the lock, so direct traffic can resume. Do not rely on this as a persistent fail-closed guarantee.
+
+The [macOS](docs/macos.md) and [Windows](docs/windows.md) guides explain manual proxy setup and recovery.
+
 ## Background behavior and battery
 
-iOS doesn't keep a background app's sockets alive for long. To stay running, the app loops **silent audio** (8 kHz, in 30-second segments). The audio mixes with other apps (`mixWithOthers`) at zero volume. UI timers run only while the screen is visible, and idle UDP flows are cleaned up after 60 seconds.
+iOS doesn't keep a background app's sockets alive for long. To stay running, the app loops **silent audio** (8 kHz, in 30-second segments). The audio mixes with other apps (`mixWithOthers`) at zero volume. UI polling runs only while the screen is visible, with a slower background heartbeat, and idle UDP flows are cleaned up after 60 seconds.
 
 > The silent-audio background mode may not pass App Store review. This app is intended for personal sideloading or developer-signed builds.
 
@@ -99,7 +103,7 @@ xcodegen generate
 open HotspotProxy.xcodeproj
 ```
 
-- The project has two targets: `HotspotProxy` (the app) and `HotspotProxyWidget` (the WidgetKit extension).
+- The project has three targets: `HotspotProxy` (the app), `HotspotProxyWidget` (the WidgetKit extension), and `HotspotProxyTests` (hosted tests).
 - Signing comes from `Config/Signing.xcconfig`, which commits only placeholders. Put your own `DEVELOPMENT_TEAM` and `BUNDLE_ID_PREFIX` in `Config/Signing.local.xcconfig` (git-ignored) and run `xcodegen generate`. The bundle IDs, the App Group `group.<prefix>.hotspotproxy` the targets share, and the Keychain service all derive from that prefix.
 - Icon sources are in `design/icon/*.svg`. The design system is in [`DESIGN.md`](DESIGN.md).
 

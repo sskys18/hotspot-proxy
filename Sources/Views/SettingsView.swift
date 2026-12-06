@@ -31,12 +31,12 @@ struct SettingsView: View {
                             .onSubmit(commitPort)
                             .accessibilityLabel("Port number")
                     }
-                    .disabled(m.running)
+                    .disabled(m.requested || m.running)
                     Toggle("Start on Launch", isOn: $m.autoStart)
                 } header: {
                     Text("Proxy")
                 } footer: {
-                    if m.running {
+                    if m.requested || m.running {
                         Text("Stop the proxy to change the port.")
                     } else if !portValid && !portText.isEmpty {
                         Text("Enter a number between 1024 and 65535.").foregroundStyle(.red)
@@ -75,7 +75,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Network Interfaces")
                 } footer: {
-                    Text("Interfaces starting with “bridge” are your Personal Hotspot. Other devices connect to that address.")
+                    Text("Interfaces starting with “ap” or “bridge” are your Personal Hotspot. Other devices connect to that address.")
                 }
 
                 Section("Help") {

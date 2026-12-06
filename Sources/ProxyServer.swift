@@ -1,138 +1,146 @@
 import CryptoKit
 import Foundation
 import Network
-import os
 
-/// Proxy serving HTTP (incl. CONNECT) and SOCKS5 on the same port.
-/// Only Personal Hotspot clients that present the proxy password are served.
+/// All listener/session state is confined to queue. Socket I/O is asynchronous and backpressured.
 final class ProxyServer {
     let queue = DispatchQueue(label: "proxy", qos: .userInitiated)
-    private var listener: NWListener?
+    private var listeners: [NWListener] = []
+    private var readyHosts: Set<String> = []
+    private var generation: UUID?
     private var live: [ObjectIdentifier: Session] = [:]
+    private var bytes: UInt64 = 0
     var onStats: ((Int, UInt64) -> Void)?
-    var onState: ((String?) -> Void)?
-    private let bytes = OSAllocatedUnfairLock(initialState: UInt64(0))
-    private lazy var udp = UdpRelay(queue: queue)
-    /// Hotspot clients holding an open SOCKS5 UDP ASSOCIATE control connection (count per address). Accessed on `queue`.
-    private var associations: [NWEndpoint.Host: Int] = [:]
-    /// Each session gets a serial queue targeting this concurrent queue, so connections run in parallel across cores.
-    private let work = DispatchQueue(label: "proxy.sessions", qos: .userInitiated, attributes: .concurrent)
-    static let maxSessions = 256
+    var onState: ((UUID, String?) -> Void)?
 
-    func start(port: UInt16, auth: ProxyAuth) {
-        stop()
-        do {
-            let params = Tcp.params()
-            params.allowLocalEndpointReuse = true
-            let l = try NWListener(using: params, on: NWEndpoint.Port(rawValue: port)!)
-            l.newConnectionHandler = { [weak self] c in self?.accept(c, auth: auth) }
-            l.stateUpdateHandler = { [weak self] s in
-                switch s {
-                case .ready: self?.onState?(nil)
-                case .failed(let e): self?.onState?("Listener error: \(e)")
-                default: break
+    /// Bind only the selected hotspot address, never a wildcard LAN listener.
+    /// Hosts are deduplicated by their canonical form: one address reachable under two
+    /// spellings would otherwise be bound twice and fail with EADDRINUSE on any port.
+    func start(port: UInt16, hosts: [String], generation: UUID, auth: ProxyAuth) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.stopOnQueue()
+            self.generation = generation
+            do {
+                let hosts = ProxySnapshot.uniqueHosts(hosts)
+                guard !hosts.isEmpty, port > 0, let endpointPort = NWEndpoint.Port(rawValue: port) else { throw ProxyError.invalidPort }
+                var outcomes: [String: Bool] = [:]
+                // Report running as soon as one listener is up, and only fail when all are
+                // gone: one unusable address must not take the whole proxy down.
+                func settle(_ host: String, ready isReady: Bool) {
+                    outcomes[host] = isReady
+                    guard generation == self.generation else { return }
+                    if outcomes.values.contains(true) {
+                        self.onState?(generation, nil)
+                    } else if outcomes.count == hosts.count {
+                        self.onState?(generation, "No hotspot address could accept connections")
+                    }
                 }
+                for host in hosts {
+                    let params = Tcp.params()
+                    params.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host(host), port: endpointPort)
+                    let listener: NWListener
+                    do { listener = try NWListener(using: params) }
+                    catch { settle(host, ready: false); continue }
+                    self.listeners.append(listener)
+                    listener.newConnectionHandler = { [weak self] c in
+                        guard let self, self.generation == generation else { c.cancel(); return }
+                        self.accept(c, auth: auth)
+                    }
+                    listener.stateUpdateHandler = { [weak self] state in
+                        guard let self, self.generation == generation else { return }
+                        switch state {
+                        case .ready:
+                            self.readyHosts.insert(host)
+                            settle(host, ready: true)
+                        case .failed(let error):
+                            self.retire(listener, host: host, error: error, generation: generation)
+                            settle(host, ready: false)
+                        case .waiting:
+                            // Waiting is transient (interface not yet usable); the listener
+                            // retries on its own. Treating it as fatal killed healthy hosts.
+                            break
+                        default: break
+                        }
+                    }
+                    listener.start(queue: self.queue)
+                }
+            } catch {
+                self.stopOnQueue()
+                self.onState?(generation, "Failed to start: \(error)")
             }
-            l.start(queue: queue)
-            listener = l
-            queue.async { [self] in
-                udp.isAllowed = { [weak self] ip in self?.associations[ip] != nil }
-                udp.onBytes = { [weak self] n in self?.bytes.withLock { $0 &+= UInt64(n) } }
-                udp.start(port: port)
-            }
-        } catch {
-            onState?("Failed to start: \(error)")
         }
     }
 
-    func stop() {
-        listener?.cancel(); listener = nil
-        queue.async { [weak self] in
-            self?.udp.stop()
-            self?.associations.removeAll()
-            self?.live.values.forEach { s in s.queue.async { s.close() } }
-            self?.live.removeAll()
-            self?.report()
+    /// One host failing must not take down the others: only report when every host is gone.
+    private func retire(_ listener: NWListener, host: String, error: Error, generation: UUID) {
+        guard generation == self.generation else { return }
+        listener.stateUpdateHandler = nil
+        listener.newConnectionHandler = nil
+        listener.cancel()
+        listeners.removeAll { $0 === listener }
+        readyHosts.remove(host)
+        if listeners.isEmpty {
+            stopOnQueue()
+            onState?(generation, "Listener error: \(error)")
         }
+    }
+
+    func stop() { queue.async { [weak self] in self?.stopOnQueue() } }
+
+    private func stopOnQueue() {
+        generation = nil
+        for listener in listeners {
+            listener.stateUpdateHandler = nil
+            listener.newConnectionHandler = nil
+            listener.cancel()
+        }
+        listeners.removeAll()
+        readyHosts.removeAll()
+        let sessions = Array(live.values)
+        live.removeAll()
+        sessions.forEach { $0.close() }
+        report()
     }
 
     private func accept(_ c: NWConnection, auth: ProxyAuth) {
-        guard case .hostPort(let ip, _) = c.endpoint, live.count < Self.maxSessions else { c.cancel(); return }
-        let s = Session(client: c, auth: auth, queue: DispatchQueue(label: "proxy.s", target: work))
-        let id = ObjectIdentifier(s)
-        live[id] = s
-        s.onBytes = { [weak self] n in self?.bytes.withLock { $0 &+= UInt64(n) } }
-        s.onClose = { [weak self] in self?.queue.async { self?.live[id] = nil } }
-        s.onAssociate = { [weak self] on in self?.queue.async { self?.associate(ip, on) } }
-        s.queue.async { s.start() }
+        guard live.count < ProxyProtocol.maxSessions else { c.cancel(); return }
+        let session = Session(client: c, auth: auth, queue: queue)
+        let id = ObjectIdentifier(session)
+        live[id] = session
+        session.onBytes = { [weak self] n in self?.bytes &+= UInt64(n) }
+        session.onClose = { [weak self] in self?.live[id] = nil }
+        session.start()
     }
 
-    private func associate(_ ip: NWEndpoint.Host, _ on: Bool) {
-        let n = (associations[ip] ?? 0) + (on ? 1 : -1)
-        associations[ip] = n > 0 ? n : nil
-        if n <= 0 { udp.drop(ip) }
-    }
-
-    /// Called only while the UI is visible (never wakes the main thread in background).
-    private func report() {
-        let n = live.count, b = bytes.withLock { $0 }
-        onStats?(n, b)
-    }
+    private func report() { onStats?(live.count, bytes) }
     func pollStats() { queue.async { [weak self] in self?.report() } }
+    private enum ProxyError: Error { case invalidPort }
 }
 
-/// Destinations the proxy refuses to reach: any address of the iPhone itself, loopback, link-local and multicast.
 enum Destination {
-    static func isForbidden(_ h: NWEndpoint.Host) -> Bool {
-        switch h {
-        case .ipv4(let a):
-            let b = [UInt8](a.rawValue)
-            return b[0] == 0 || b[0] == 127 || (b[0] == 169 && b[1] == 254) || b[0] >= 224 || Hotspot.isOwnAddress(h)
-        case .ipv6(let a):
-            if let v4 = a.asIPv4 { return isForbidden(.ipv4(v4)) }
-            return a.isLoopback || a.isLinkLocal || a.isMulticast || a == .any || Hotspot.isOwnAddress(h)
-        default:
-            return false   // names are checked again on the resolved endpoint
+    static func isForbidden(_ host: NWEndpoint.Host) -> Bool {
+        switch host {
+        case .ipv4(let address):
+            let b = [UInt8](address.rawValue)
+            return b[0] == 0 || b[0] == 127 || (b[0] == 169 && b[1] == 254) || b[0] >= 224 || Hotspot.isOwnAddress(host)
+        case .ipv6(let address):
+            if let v4 = address.asIPv4 { return isForbidden(.ipv4(v4)) }
+            return address.isLoopback || address.isLinkLocal || address.isMulticast || address == .any || Hotspot.isOwnAddress(host)
+        default: return false
         }
     }
 
-    /// The host to dial. On IPv6-only cellular (NAT64) Network.framework refuses IPv4 literals with
-    /// "No network route", so IPv4 is first translated through the system's NAT64 synthesis.
-    /// getaddrinfo returns the IPv4 address itself on networks that have IPv4. Nil when it fails.
-    static func dialable(_ h: NWEndpoint.Host) -> NWEndpoint.Host? {
-        guard case .ipv4(let v4) = h else { return h }
-        var hints = addrinfo()
-        hints.ai_flags = AI_V4MAPPED_CFG | AI_ADDRCONFIG
-        hints.ai_family = AF_UNSPEC
-        hints.ai_socktype = SOCK_STREAM
-        var res: UnsafeMutablePointer<addrinfo>?
-        guard getaddrinfo("\(v4)", nil, &hints, &res) == 0, let first = res else { return nil }
-        defer { freeaddrinfo(res) }
-        switch first.pointee.ai_family {
-        case AF_INET:
-            return h
-        case AF_INET6:
-            let bytes = first.pointee.ai_addr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) {
-                withUnsafeBytes(of: $0.pointee.sin6_addr) { Data($0) }
-            }
-            return IPv6Address(bytes).map { .ipv6($0) }
-        default:
-            return nil
-        }
-    }
-
-    /// Resolved endpoint check; anything that is not a concrete address is refused.
-    static func isForbidden(resolved e: NWEndpoint?) -> Bool {
-        guard case .hostPort(let h, _)? = e else { return true }
-        switch h {
-        case .ipv4, .ipv6: return isForbidden(h)
+    static func isForbidden(resolved endpoint: NWEndpoint?) -> Bool {
+        guard case .hostPort(let host, _)? = endpoint else { return true }
+        switch host {
+        case .ipv4, .ipv6: return isForbidden(host)
         default: return true
         }
     }
 }
 
-/// Client authentication (SOCKS5 username/password, HTTP Basic) and the proxy identity proof for the Mac.
-struct ProxyAuth: Sendable {
+struct ProxyAuth {
     static let username = "hotspot"
     static let identifyPath = "/hotspot-proxy/identify?n="
     let password: String
@@ -143,29 +151,36 @@ struct ProxyAuth: Sendable {
         basic = Data(("Basic " + Data("\(Self.username):\(password)".utf8).base64EncodedString()).utf8)
     }
 
-    func accepts(user: Data, pass: Data) -> Bool {
-        // Evaluate both so timing does not reveal which half was wrong.
-        let u = Self.equal(user, Data(Self.username.utf8)), p = Self.equal(pass, Data(password.utf8))
-        return u && p
+    private func equal(_ a: Data, _ b: Data) -> Bool {
+        guard a.count == b.count else { return false }
+        return zip(a, b).reduce(UInt8(0)) { $0 | ($1.0 ^ $1.1) } == 0
     }
 
-    func accepts(proxyAuthorization value: String) -> Bool { Self.equal(Data(value.utf8), basic) }
+    func accepts(user: Data, pass: Data) -> Bool {
+        let userOK = equal(user, Data(Self.username.utf8))
+        let passOK = equal(pass, Data(password.utf8))
+        return userOK && passOK
+    }
 
-    /// HMAC-SHA256(password, "hotspot-proxy-identify:" + nonce) in lowercase hex.
+    func accepts(proxyAuthorization value: String) -> Bool { equal(Data(value.utf8), basic) }
+
     func identify(nonce: String) -> String {
         let mac = HMAC<SHA256>.authenticationCode(for: Data("hotspot-proxy-identify:\(nonce)".utf8),
                                                   using: SymmetricKey(data: Data(password.utf8)))
         return mac.map { String(format: "%02x", $0) }.joined()
     }
-
-    /// Constant time for equal lengths; the length itself is not secret.
-    private static func equal(_ a: Data, _ b: Data) -> Bool {
-        guard a.count == b.count else { return false }
-        return zip(a, b).reduce(UInt8(0)) { $0 | ($1.0 ^ $1.1) } == 0
-    }
 }
 
 enum Tcp {
+    /// SOCKS carries address bytes, not an IPv6 zone identifier. The bound listener
+    /// supplies interface scope; compare the peer bytes within that scope.
+    static func sameHost(_ lhs: NWEndpoint.Host, _ rhs: NWEndpoint.Host) -> Bool {
+        switch (lhs, rhs) {
+        case (.ipv4(let a), .ipv4(let b)): return a.rawValue == b.rawValue
+        case (.ipv6(let a), .ipv6(let b)): return a.rawValue == b.rawValue
+        default: return lhs == rhs
+        }
+    }
     static func params() -> NWParameters {
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
@@ -175,276 +190,264 @@ enum Tcp {
         return NWParameters(tls: nil, tcp: tcp)
     }
     static let chunk = 128 * 1024
-    /// A client must finish auth and its request within this window.
-    static let handshakeTimeout: DispatchTimeInterval = .seconds(10)
+}
+
+/// On IPv6-only cellular (NAT64/DNS64), Network.framework cannot reach IPv4 literals directly.
+/// getaddrinfo synthesizes the NAT64 IPv6 address for an IPv4 literal; elsewhere it returns IPv4 and we keep the host as-is.
+enum Nat64 {
+    static func host(_ s: String) -> NWEndpoint.Host {
+        guard IPv4Address(s) != nil else { return NWEndpoint.Host(s) }
+        var hints = addrinfo()
+        hints.ai_flags = AI_DEFAULT
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_STREAM
+        var res: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(s, nil, &hints, &res) == 0 else { return NWEndpoint.Host(s) }
+        defer { freeaddrinfo(res) }
+        var p = res
+        while let ai = p {
+            if ai.pointee.ai_family == AF_INET6, let sa = ai.pointee.ai_addr {
+                let a6 = sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee.sin6_addr }
+                if let v6 = IPv6Address(withUnsafeBytes(of: a6) { Data($0) }) { return .ipv6(v6) }
+            }
+            p = ai.pointee.ai_next
+        }
+        return NWEndpoint.Host(s)
+    }
 }
 
 final class Session {
     let client: NWConnection
-    let auth: ProxyAuth
-    var upstream: NWConnection?
+    private let auth: ProxyAuth
+    private var upstream: NWConnection?
+    private var udp: UdpRelay?
     let queue: DispatchQueue
-    var buf = Data()
-    var closed = false
-    private var established = false
-    private var associated = false
-    private var finished = 0   // directions that hit EOF; session closes at 2
+    private var buf = Data()
+    private var closed = false
+    private var inputEnded = false
+    private var finished = 0
+    private var handshakeTimer: DispatchSourceTimer?
+    private let handshakeTimeout: TimeInterval
     var onBytes: ((Int) -> Void)?
     var onClose: (() -> Void)?
-    var onAssociate: ((Bool) -> Void)?
 
-    init(client: NWConnection, auth: ProxyAuth, queue: DispatchQueue) {
-        self.client = client; self.auth = auth; self.queue = queue
+    init(client: NWConnection, auth: ProxyAuth, queue: DispatchQueue, handshakeTimeout: TimeInterval = ProxyProtocol.handshakeTimeout) {
+        self.client = client; self.auth = auth; self.queue = queue; self.handshakeTimeout = handshakeTimeout
     }
 
     func start() {
-        var began = false
-        client.stateUpdateHandler = { [weak self] s in
-            guard let self else { return }
-            switch s {
-            case .ready:
-                guard !began else { return }
-                began = true
-                // Only clients that reached us through a Personal Hotspot interface are served.
-                if Hotspot.arrivedOnHotspot(self.client.currentPath?.localEndpoint) { self.begin() } else { self.close() }
-            case .failed, .cancelled: self.close()
-            default: break
-            }
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + handshakeTimeout)
+        timer.setEventHandler { [weak self] in self?.close() }
+        timer.resume(); handshakeTimer = timer
+        client.stateUpdateHandler = { [weak self] state in
+            if case .failed = state { self?.close() }
+            if case .cancelled = state { self?.close() }
         }
         client.start(queue: queue)
-        queue.asyncAfter(deadline: .now() + Tcp.handshakeTimeout) { [weak self] in
-            if let self, !self.established { self.close() }
-        }
-    }
-
-    private func begin() {
         need(1) { [weak self] in
             guard let self else { return }
-            if self.buf.first == 0x05 { self.socksGreeting() } else { self.readHttpHeader() }
+            if self.buf.first == 5 { self.socksGreeting() } else { self.readHttpHeader() }
         }
     }
 
-    // MARK: buffered reading
+    private func endHandshake() { handshakeTimer?.cancel(); handshakeTimer = nil }
+
     private func need(_ n: Int, _ then: @escaping () -> Void) {
+        guard !closed else { return }
         if buf.count >= n { then(); return }
-        client.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, done, err in
+        guard !inputEnded else { close(); return }
+        client.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, done, error in
             guard let self, !self.closed else { return }
-            if let data, !data.isEmpty { self.buf.append(data) }
-            if err != nil || (done && self.buf.count < n) { self.close(); return }
+            if let data { self.buf.append(data) }
+            self.inputEnded = done
+            if error != nil { self.close(); return }
             self.need(n, then)
         }
     }
 
     private func take(_ n: Int) -> Data {
-        let d = buf.prefix(n); buf.removeFirst(n); return Data(d)
+        let data = Data(buf.prefix(n)); buf.removeFirst(n); return data
     }
 
-    /// Sends `d`, then closes once it has been handed to the network.
-    private func sendThenClose(_ d: Data) {
-        client.send(content: d, completion: .contentProcessed { [weak self] _ in self?.close() })
+    private func send(_ data: Data, then: @escaping () -> Void) {
+        client.send(content: data, completion: .contentProcessed { [weak self] error in
+            guard let self, !self.closed else { return }
+            if error != nil { self.close() } else { then() }
+        })
     }
 
-    // MARK: SOCKS5
-    /// Only username/password (RFC 1929) is offered; "no auth" clients get 0xFF.
+    private func failSocks(_ code: UInt8) {
+        send(Data([5, code, 0, 1, 0, 0, 0, 0, 0, 0])) { [weak self] in self?.close() }
+    }
+
     private func socksGreeting() {
-        need(2) { [self] in
-            let nm = Int(buf[buf.startIndex + 1])
-            need(2 + nm) { [self] in
-                let methods = take(2 + nm).dropFirst(2)
-                guard methods.contains(0x02) else { sendThenClose(Data([5, 0xFF])); return }
-                client.send(content: Data([5, 2]), completion: .contentProcessed { _ in })
-                socksLogin()
+        need(2) { [weak self] in
+            guard let self else { return }
+            let count = Int(self.buf[self.buf.startIndex + 1])
+            self.need(2 + count) { [weak self] in
+                guard let self else { return }
+                let greeting = self.take(2 + count)
+                guard ProxyProtocol.acceptsPasswordAuthentication(greeting) else {
+                    self.send(Data([5, 255])) { [weak self] in self?.close() }
+                    return
+                }
+                self.send(Data([5, 2])) { [weak self] in self?.socksLogin() }
             }
         }
     }
 
-    /// VER(1)=1 ULEN(1) UNAME PLEN(1) PASSWD
     private func socksLogin() {
-        need(2) { [self] in
-            guard buf[buf.startIndex] == 1 else { sendThenClose(Data([1, 1])); return }
-            let ulen = Int(buf[buf.startIndex + 1])
-            need(2 + ulen + 1) { [self] in
-                let plen = Int(buf[buf.startIndex + 2 + ulen])
-                need(3 + ulen + plen) { [self] in
-                    let r = take(3 + ulen + plen)
-                    let user = r.subdata(in: r.startIndex + 2 ..< r.startIndex + 2 + ulen)
-                    let pass = r.subdata(in: r.startIndex + 3 + ulen ..< r.endIndex)
-                    guard auth.accepts(user: user, pass: pass) else { sendThenClose(Data([1, 1])); return }
-                    client.send(content: Data([1, 0]), completion: .contentProcessed { _ in })
-                    socksRequest()
+        need(2) { [weak self] in
+            guard let self else { return }
+            guard self.buf[self.buf.startIndex] == 1 else {
+                self.send(Data([1, 1])) { [weak self] in self?.close() }; return
+            }
+            let ulen = Int(self.buf[self.buf.startIndex + 1])
+            self.need(3 + ulen) { [weak self] in
+                guard let self else { return }
+                let plen = Int(self.buf[self.buf.startIndex + 2 + ulen])
+                self.need(3 + ulen + plen) { [weak self] in
+                    guard let self else { return }
+                    let login = self.take(3 + ulen + plen)
+                    let user = login.subdata(in: 2..<(2 + ulen))
+                    let pass = login.subdata(in: (3 + ulen)..<login.count)
+                    guard self.auth.accepts(user: user, pass: pass) else {
+                        self.send(Data([1, 1])) { [weak self] in self?.close() }; return
+                    }
+                    self.send(Data([1, 0])) { [weak self] in self?.socksRequest() }
                 }
             }
         }
     }
 
     private func socksRequest() {
-        need(5) { [self] in
-            let b = Array(buf.prefix(5))
-            guard b[0] == 5, b[1] == 1 || b[1] == 3 else { sendThenClose(reply(7)); return }
-            let cmd = b[1]
-            let atyp = b[3]
-            let addrLen: Int
-            switch atyp {
-            case 1: addrLen = 4
-            case 3: addrLen = 1 + Int(b[4])
-            case 4: addrLen = 16
-            default: sendThenClose(reply(8)); return
+        need(5) { [weak self] in
+            guard let self else { return }
+            let b = Array(self.buf.prefix(5))
+            guard b[0] == 5, b[2] == 0, b[1] == 1 || b[1] == 3 else { self.failSocks(7); return }
+            let count: Int
+            switch b[3] {
+            case 1: count = 10
+            case 4: count = 22
+            case 3: count = 7 + Int(b[4])
+            default: self.failSocks(8); return
             }
-            need(4 + addrLen + 2) { [self] in
-                let r = Array(take(4 + addrLen + 2))
-                let a = Array(r[4..<(4 + addrLen)])
-                let host: String
-                switch atyp {
-                case 1: host = a.map(String.init).joined(separator: ".")
-                case 3: host = String(decoding: a[1...], as: UTF8.self)
-                default: host = stride(from: 0, to: 16, by: 2).map { String(format: "%x", (UInt16(a[$0]) << 8) | UInt16(a[$0 + 1])) }.joined(separator: ":")
-                }
-                let port = (UInt16(r[4 + addrLen]) << 8) | UInt16(r[5 + addrLen])
-                if cmd == 3 { udpAssociate(); return }
-                connect(host: host, port: port) { [self] ok in
-                    guard ok else { sendThenClose(reply(5)); return }
-                    client.send(content: reply(0), completion: .contentProcessed { _ in })
-                    pipe()
+            self.need(count) { [weak self] in
+                guard let self else { return }
+                let request = self.take(count)
+                guard let (address, _) = ProxyProtocol.address(Data(request.dropFirst(3))) else { self.failSocks(8); return }
+                if b[1] == 3 { self.udpAssociate(address); return }
+                self.connect(host: address.host, port: address.port) { [weak self] ok in
+                    guard let self else { return }
+                    guard ok else { self.failSocks(5); return }
+                    self.send(Data([5, 0, 0, 1, 0, 0, 0, 0, 0, 0])) { [weak self] in self?.pipe() }
                 }
             }
         }
     }
 
-    /// UDP ASSOCIATE: reply with the UDP relay on the same IP/port and hold until the TCP control connection closes.
-    /// A link-local address is useless without the client's zone, so it is answered as unspecified (client reuses the server address).
-    private func udpAssociate() {
-        var resp = reply(0)
-        if case .hostPort(let h, let p)? = client.currentPath?.localEndpoint {
-            let port = Data([UInt8(p.rawValue >> 8), UInt8(p.rawValue & 0xff)])
-            switch h {
-            case .ipv4(let v4): resp = Data([5, 0, 0, 1]) + v4.rawValue + port
-            case .ipv6(let v6) where !v6.isLinkLocal: resp = Data([5, 0, 0, 4]) + v6.rawValue + port
-            case .ipv6: resp = Data([5, 0, 0, 4]) + Data(count: 16) + port
-            default: break
+    private func udpAssociate(_ requested: ProxyProtocol.Address) {
+        guard case .hostPort(let peer, _ ) = client.endpoint,
+              case .hostPort(let local, _)? = client.currentPath?.localEndpoint,
+              requested.type != 3,
+              requested.isUnspecified || Tcp.sameHost(NWEndpoint.Host(requested.host), peer) else { failSocks(8); return }
+        let relay = UdpRelay(queue: queue, local: local, peer: peer, clientPort: requested.port)
+        udp = relay
+        relay.onBytes = { [weak self] n in self?.onBytes?(n) }
+        relay.onFailure = { [weak self] in self?.close() }
+        relay.start { [weak self] reply in
+            guard let self, !self.closed else { return }
+            guard let reply else { self.failSocks(1); return }
+            self.send(reply) { [weak self] in
+                self?.endHandshake()
+                self?.holdOpen()
             }
         }
-        established = true
-        associated = true
-        onAssociate?(true)
-        client.send(content: resp, completion: .contentProcessed { _ in })
-        holdOpen()
     }
 
     private func holdOpen() {
-        client.receive(minimumIncompleteLength: 1, maximumLength: 1024) { [weak self] _, _, done, err in
-            if done || err != nil { self?.close() } else { self?.holdOpen() }
+        guard !inputEnded else { close(); return }
+        client.receive(minimumIncompleteLength: 1, maximumLength: 1024) { [weak self] _, _, done, error in
+            guard let self, !self.closed else { return }
+            if done || error != nil { self.close() } else { self.holdOpen() }
         }
     }
 
-    private func reply(_ code: UInt8) -> Data { Data([5, code, 0, 1, 0, 0, 0, 0, 0, 0]) }
-
-    // MARK: HTTP
     private func readHttpHeader() {
-        if let r = buf.range(of: Data("\r\n\r\n".utf8)) {
-            let head = String(decoding: buf[buf.startIndex..<r.lowerBound], as: UTF8.self)
-            buf.removeSubrange(buf.startIndex..<r.upperBound)
+        if let range = buf.range(of: Data("\r\n\r\n".utf8)) {
+            guard buf.distance(from: buf.startIndex, to: range.upperBound) <= 64 * 1024,
+                  let head = String(data: buf[buf.startIndex..<range.lowerBound], encoding: .utf8) else { close(); return }
+            buf.removeSubrange(buf.startIndex..<range.upperBound)
             handleHttp(head)
-            return
-        }
-        if buf.count > 64 * 1024 { close(); return }
-        need(buf.count + 1) { [weak self] in self?.readHttpHeader() }
+        } else if buf.count >= 64 * 1024 { close() }
+        else { need(buf.count + 1) { [weak self] in self?.readHttpHeader() } }
     }
 
-    private func httpStatus(_ status: String, extra: String = "") -> Data {
-        Data("HTTP/1.1 \(status)\r\n\(extra)Content-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+    private func httpError(_ status: String) {
+        send(Data("HTTP/1.1 \(status)\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".utf8)) { [weak self] in self?.close() }
     }
 
     private func handleHttp(_ head: String) {
         var lines = head.components(separatedBy: "\r\n")
-        let parts = lines[0].split(separator: " ", maxSplits: 2).map(String.init)
-        guard parts.count == 3 else { close(); return }
-        let method = parts[0], target = parts[1], version = parts[2]
-
-        if method == "GET", target.hasPrefix(ProxyAuth.identifyPath) {
-            identify(nonce: String(target.dropFirst(ProxyAuth.identifyPath.count)))
+        let parts = lines[0].split(separator: " ", omittingEmptySubsequences: false).map(String.init)
+        guard parts.count == 3, !parts[0].isEmpty, ["HTTP/1.0", "HTTP/1.1"].contains(parts[2]) else { httpError("400 Bad Request"); return }
+        if parts[0] == "GET", parts[1].hasPrefix(ProxyAuth.identifyPath) {
+            let nonce = String(parts[1].dropFirst(ProxyAuth.identifyPath.count))
+            guard (32...128).contains(nonce.count), nonce.allSatisfy({ $0.isHexDigit && $0.isASCII }) else { httpError("400 Bad Request"); return }
+            let body = auth.identify(nonce: nonce)
+            send(Data("HTTP/1.1 200 OK\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)".utf8)) { [weak self] in self?.close() }
             return
         }
-
         let credentials = lines.dropFirst().first { $0.lowercased().hasPrefix("proxy-authorization:") }
             .map { $0.dropFirst("proxy-authorization:".count).trimmingCharacters(in: .whitespaces) }
         guard let credentials, auth.accepts(proxyAuthorization: credentials) else {
-            sendThenClose(httpStatus("407 Proxy Authentication Required", extra: "Proxy-Authenticate: Basic realm=\"hotspot\"\r\n"))
+            send(Data("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"hotspot\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)) { [weak self] in self?.close() }
             return
         }
-
-        if method.uppercased() == "CONNECT" {
-            let (h, p) = splitHostPort(target, defaultPort: 443)
-            connect(host: h, port: p) { [self] ok in
-                guard ok else { sendThenClose(httpStatus("502 Bad Gateway")); return }
-                client.send(content: Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8), completion: .contentProcessed { _ in })
-                pipe()
+        guard let target = ProxyProtocol.httpTarget(parts[1], connect: parts[0] == "CONNECT") else { httpError("400 Bad Request"); return }
+        if parts[0] == "CONNECT" {
+            connect(host: target.host, port: target.port) { [weak self] ok in
+                guard let self else { return }
+                if ok { self.send(Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8)) { [weak self] in self?.pipe() } }
+                else { self.httpError("502 Bad Gateway") }
             }
             return
         }
-
-        guard let url = URL(string: target), let host = url.host else {
-            sendThenClose(httpStatus("400 Bad Request"))
-            return
-        }
-        let port = UInt16(url.port ?? 80)
-        var path = url.path.isEmpty ? "/" : url.path
-        if let q = url.query { path += "?" + q }
-        lines[0] = "\(method) \(path) \(version)"
+        lines[0] = "\(parts[0]) \(target.path) \(parts[2])"
         lines = lines.filter {
-            let k = $0.lowercased()
-            return !(k.hasPrefix("proxy-connection:") || k.hasPrefix("connection:") || k.hasPrefix("keep-alive:") || k.hasPrefix("proxy-authorization:"))
+            let name = $0.split(separator: ":", maxSplits: 1).first?.lowercased() ?? ""
+            return !["proxy-connection", "connection", "keep-alive", "proxy-authorization"].contains(name)
         }
         lines.append("Connection: close")
-        let newHead = Data((lines.joined(separator: "\r\n") + "\r\n\r\n").utf8)
-        connect(host: host, port: port) { [self] ok in
-            guard ok else { sendThenClose(httpStatus("502 Bad Gateway")); return }
-            upstream?.send(content: newHead, completion: .contentProcessed { _ in })
-            pipe()
+        let header = Data((lines.joined(separator: "\r\n") + "\r\n\r\n").utf8)
+        connect(host: target.host, port: target.port) { [weak self] ok in
+            guard let self else { return }
+            guard ok else { self.httpError("502 Bad Gateway"); return }
+            self.upstream?.send(content: header, completion: .contentProcessed { [weak self] error in
+                if error != nil { self?.close() } else { self?.pipe() }
+            })
         }
     }
 
-    /// Unauthenticated on purpose: lets the Mac verify this is its own proxy before it sends any credentials.
-    private func identify(nonce: String) {
-        guard (32...128).contains(nonce.count), nonce.allSatisfy(\.isHexDigit) else {
-            sendThenClose(httpStatus("400 Bad Request")); return
-        }
-        let body = auth.identify(nonce: nonce)
-        sendThenClose(Data("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)".utf8))
-    }
-
-    private func splitHostPort(_ s: String, defaultPort: UInt16) -> (String, UInt16) {
-        if s.hasPrefix("["), let end = s.firstIndex(of: "]") {
-            let h = String(s[s.index(after: s.startIndex)..<end])
-            let rest = s[s.index(after: end)...]
-            return (h, rest.hasPrefix(":") ? UInt16(rest.dropFirst()) ?? defaultPort : defaultPort)
-        }
-        if let i = s.lastIndex(of: ":"), let p = UInt16(s[s.index(after: i)...]) { return (String(s[..<i]), p) }
-        return (s, defaultPort)
-    }
-
-    // MARK: upstream + relay
-    /// Connects to the destination; refuses forbidden literals up front and forbidden resolved addresses at ready.
     private func connect(host: String, port: UInt16, _ done: @escaping (Bool) -> Void) {
-        let h = NWEndpoint.Host(host)
-        guard let p = NWEndpoint.Port(rawValue: port), port != 0, !Destination.isForbidden(h),
-              let target = Destination.dialable(h) else { done(false); return }
-        let up = NWConnection(host: target, port: p, using: Tcp.params())
+        guard port > 0, let p = NWEndpoint.Port(rawValue: port), !Destination.isForbidden(NWEndpoint.Host(host)) else { done(false); return }
+        let up = NWConnection(host: Nat64.host(host), port: p, using: Tcp.params())
         upstream = up
-        var fired = false
-        up.stateUpdateHandler = { [weak self] s in
-            switch s {
+        var callback: ((Bool) -> Void)? = done
+        up.stateUpdateHandler = { [weak self] state in
+            guard let self, !self.closed else { return }
+            switch state {
             case .ready:
-                guard !fired else { break }
-                fired = true
-                if Destination.isForbidden(resolved: up.currentPath?.remoteEndpoint) {
-                    up.stateUpdateHandler = nil; up.cancel(); self?.upstream = nil; done(false)
-                } else {
-                    self?.established = true
-                    done(true)
+                guard !Destination.isForbidden(resolved: up.currentPath?.remoteEndpoint) else {
+                    up.stateUpdateHandler = nil; up.cancel(); self.upstream = nil
+                    let completion = callback; callback = nil; completion?(false)
+                    return
                 }
+                let completion = callback; callback = nil; completion?(true)
             case .failed, .waiting:
-                if !fired { fired = true; done(false) } else { self?.close() }
-            case .cancelled: if fired { self?.close() }
+                if let completion = callback { callback = nil; completion(false) } else { self.close() }
+            case .cancelled: self.close()
             default: break
             }
         }
@@ -452,39 +455,51 @@ final class Session {
     }
 
     private func pipe() {
-        guard let up = upstream else { close(); return }
-        if !buf.isEmpty { let d = buf; buf = Data(); up.send(content: d, completion: .contentProcessed { _ in }) }
-        relay(from: client, to: up)
+        guard !closed, let up = upstream else { close(); return }
+        endHandshake()
+        // Preserve EOF received with the initial request instead of reading a completed stream again.
+        let data = buf.isEmpty ? nil : buf
+        buf = Data()
+        if let data { onBytes?(data.count) }
+        if data == nil && !inputEnded {
+            relay(from: client, to: up)
+        } else {
+            up.send(content: data, contentContext: inputEnded ? .finalMessage : .defaultMessage, isComplete: inputEnded,
+                    completion: .contentProcessed { [weak self] error in
+                guard let self, !self.closed else { return }
+                if error != nil { self.close(); return }
+                if self.inputEnded { self.finishDirection() } else { self.relay(from: self.client, to: up) }
+            })
+        }
         relay(from: up, to: client)
     }
 
-    /// On EOF in one direction, forward only a FIN (half-close) and keep relaying the other direction.
+    private func finishDirection() { finished += 1; if finished == 2 { close() } }
+
     private func relay(from: NWConnection, to: NWConnection) {
-        from.receive(minimumIncompleteLength: 1, maximumLength: Tcp.chunk) { [weak self] data, _, done, err in
+        from.receive(minimumIncompleteLength: 1, maximumLength: Tcp.chunk) { [weak self] data, _, done, error in
             guard let self, !self.closed else { return }
-            if err != nil { self.close(); return }
+            if error != nil { self.close(); return }
             let payload = (data?.isEmpty == false) ? data : nil
             if let payload { self.onBytes?(payload.count) }
             if payload == nil && !done { self.relay(from: from, to: to); return }
             to.send(content: payload, contentContext: done ? .finalMessage : .defaultMessage, isComplete: done,
-                    completion: .contentProcessed { [weak self] e in
+                    completion: .contentProcessed { [weak self] error in
                 guard let self, !self.closed else { return }
-                if e != nil { self.close(); return }
-                if done {
-                    self.finished += 1
-                    if self.finished == 2 { self.close() }
-                } else {
-                    self.relay(from: from, to: to)
-                }
+                if error != nil { self.close(); return }
+                if done { self.finishDirection() } else { self.relay(from: from, to: to) }
             })
         }
     }
 
     func close() {
-        if closed { return }
+        guard !closed else { return }
         closed = true
-        client.cancel(); upstream?.cancel()
-        if associated { onAssociate?(false) }
-        onClose?()
+        endHandshake()
+        udp?.stop(); udp = nil
+        client.stateUpdateHandler = nil
+        upstream?.stateUpdateHandler = nil
+        client.cancel(); upstream?.cancel(); upstream = nil
+        let completion = onClose; onClose = nil; completion?()
     }
 }

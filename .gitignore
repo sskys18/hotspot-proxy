@@ -8,3 +8,9 @@ xcuserdata/
 *.dSYM.zip
 Config/Signing.local.xcconfig
 tmp/
+
+.build/
+.swiftpm/
+__pycache__/
+
+*.xcresult/

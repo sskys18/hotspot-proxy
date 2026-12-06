@@ -19,7 +19,7 @@ struct ConnectGuideView: View {
             } header: {
                 Text("Values to Enter")
             } footer: {
-                Text("HTTP, HTTPS, and SOCKS5 all use the same server and port. Authentication is required.")
+                Text("HTTP, HTTPS, and SOCKS5 share the TCP endpoint and require authentication. SOCKS5 UDP uses a separately negotiated port.")
             }
 
             Section("iPhone · iPad") {
@@ -74,7 +74,7 @@ struct MacSetupView: View {
             } header: {
                 Text("Terminal Commands")
             } footer: {
-                Text("Run once from the repo’s mac/ directory. A login agent then starts the watcher at every login and puts it back after a reboot.")
+                Text("Run from the repository root. A login agent starts the watcher at every login. See docs/macos.md for recovery and limitations.")
             }
         }
         .navigationTitle("Mac Auto-Connect")

@@ -14,7 +14,7 @@ enum Hotspot {
         var isHotspot: Bool { Hotspot.isHotspotInterface(interface) }
     }
 
-    static func isHotspotInterface(_ name: String) -> Bool { name.hasPrefix("bridge") }
+    static func isHotspotInterface(_ name: String) -> Bool { ProxySnapshot.isHotspotInterface(name) }
 
     /// Every IPv4/IPv6 address on every interface except loopback.
     static func addresses() -> [InterfaceAddress] {
@@ -27,7 +27,7 @@ enum Hotspot {
             let family = Int32(sa.pointee.sa_family)
             guard family == AF_INET || family == AF_INET6 else { continue }
             let name = String(cString: p.pointee.ifa_name)
-            guard name != "lo0" else { continue }
+            guard name != "lo0", (p.pointee.ifa_flags & UInt32(IFF_UP)) != 0 else { continue }
             var buf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
             guard getnameinfo(sa, socklen_t(sa.pointee.sa_len), &buf, socklen_t(buf.count), nil, 0, NI_NUMERICHOST) == 0 else { continue }
             let full = String(cString: buf)                       // "fe80::1%bridge100"
