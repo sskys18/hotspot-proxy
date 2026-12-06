@@ -26,6 +26,7 @@ rm -f /Library/LaunchDaemons/local.hotspot-tun.tailscaled.plist /usr/local/libex
 rm -f /Library/LaunchDaemons/local.hotspot-tun.*.plist \
   /usr/local/libexec/hotspot-tun.sh /usr/local/libexec/hotspot-lib.sh \
   /usr/local/libexec/hotspot-agent.sh /usr/local/libexec/hotspot-agent-install.sh \
+  /usr/local/libexec/hotspot-sing-box \
   /etc/sudoers.d/hotspot-tun
 rm -rf /usr/local/etc/hotspot-tun /usr/local/var/hotspot-tun /var/run/hotspot-tun.json
 echo "Uninstalled"

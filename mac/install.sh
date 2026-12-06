@@ -27,6 +27,20 @@ elif [ ! -s /usr/local/etc/hotspot-tun/secret ]; then
   exit 1
 fi
 
+# sing-box: pinned official release, verified by sha256, root-owned. No Homebrew.
+. ./sing-box.pin
+BIN=/usr/local/libexec/hotspot-sing-box
+if [ "$(/usr/local/libexec/hotspot-sing-box version 2>/dev/null | awk 'NR==1{print $3}')" != "$VERSION" ]; then
+  TGZ=/usr/local/var/hotspot-tun/sing-box.tgz
+  curl -fsSL --proto '=https' -o "$TGZ" \
+    "https://github.com/SagerNet/sing-box/releases/download/v$VERSION/sing-box-$VERSION-darwin-arm64.tar.gz"
+  echo "$SHA256  $TGZ" | shasum -a 256 -c - >/dev/null || { rm -f "$TGZ"; echo "sing-box checksum mismatch" >&2; exit 1; }
+  tar -xzf "$TGZ" -C /usr/local/var/hotspot-tun --strip-components 1 "sing-box-$VERSION-darwin-arm64/sing-box"
+  install -m 755 -o root -g wheel /usr/local/var/hotspot-tun/sing-box "$BIN"
+  rm -f "$TGZ" /usr/local/var/hotspot-tun/sing-box
+fi
+"$BIN" check -c config.json
+
 install -m 600 config.json /usr/local/etc/hotspot-tun/config.template.json
 install -m 644 hotspot-lib.sh /usr/local/libexec/hotspot-lib.sh
 install -m 755 hotspot-tun.sh /usr/local/libexec/hotspot-tun.sh

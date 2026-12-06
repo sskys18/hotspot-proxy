@@ -55,6 +55,8 @@ curl --connect-timeout 5 --max-time 20 --proxy-user hotspot --socks5-hostname "$
 
 ## 4. 선택 사항: sing-box TUN 자동화
 
+`install.sh`가 `mac/sing-box.pin`에 고정된 sing-box 공식 릴리스를 GitHub에서 받아 sha256을 확인한 뒤 `/usr/local/libexec/hotspot-sing-box`로 설치합니다. Homebrew는 쓰지 않습니다.
+
 먼저 위 수동 연결이 동작하는지 확인하세요. TUN을 사용할 때는 이번에 추가한 수동 프록시를 해제하여 문제를 구분하기 쉽게 합니다. 이 기능은 **macOS 전용**이며 Windows 설치 스크립트는 없습니다.
 
 ### 현재 스크립트가 지원하는 조건
@@ -71,7 +73,6 @@ Homebrew가 설치된 Mac에서 저장소를 내려받고 저장소 루트로 �
 ```bash
 git clone https://github.com/Indosaram/hotspot-proxy.git
 cd hotspot-proxy
-brew install sing-box
 sudo bash mac/install.sh
 ```
 
@@ -108,7 +109,7 @@ sudo cat /usr/local/var/hotspot-tun/dns-saved
 sudo bash mac/uninstall.sh
 ```
 
-감시기를 내리고 DNS를 복원한 뒤 설치 파일을 제거합니다. 제거는 Homebrew sing-box 패키지나 수동 OS 프록시 설정을 지우지 않습니다.
+감시기를 내리고 DNS를 복원한 뒤 설치 파일을 제거합니다. 제거는 고정 sing-box 바이너리(`/usr/local/libexec/hotspot-sing-box`)도 지우며, 수동 OS 프록시 설정은 지우지 않습니다.
 
 ### 고급 선택 사항: Tailscale CLI 전환
 

@@ -72,10 +72,9 @@ Some carriers and plans classify tethered hotspot traffic separately and throttl
 
 ### Mac: system-wide automatic proxy (optional)
 
-The `mac/` directory has a launchd setup built on [sing-box](https://sing-box.sagernet.org) TUN. It sends all traffic through the iPhone proxy, but **only while the Mac is on the hotspot**.
+The `mac/` directory has a launchd setup built on [sing-box](https://sing-box.sagernet.org) TUN. It sends all traffic through the iPhone proxy, but **only while the Mac is on the hotspot**. `install.sh` downloads the sing-box release pinned in `mac/sing-box.pin` from GitHub, verifies its sha256 and installs it root-owned as `/usr/local/libexec/hotspot-sing-box` (no Homebrew).
 
 ```bash
-brew install sing-box
 sudo bash mac/install.sh             # once; then starts at every login
 sudo bash mac/uninstall.sh           # remove
 sudo bash mac/install-tailscale.sh   # (optional) run Tailscale as a CLI daemon

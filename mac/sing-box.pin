@@ -1,0 +1,4 @@
+# Pinned sing-box release. install.sh downloads exactly this file from GitHub and refuses it unless the sha256 matches.
+# To upgrade: change both lines to a newer official release (digest from the GitHub release asset), reinstall.
+VERSION=1.14.8
+SHA256=89026ec3dc441b8d0c78f2ca80c7d01629e89b389324eec21d1273902ce564f6
