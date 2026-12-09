@@ -122,6 +122,14 @@ else
   HOST=
 fi
 write_status "$STATE" "$HOST"
+# This Mac never uses a Tailscale exit node: it goes direct here, or through the phone proxy on our
+# hotspot. A selected exit node without its default route (the Homebrew daemon behind this TUN does
+# not take it over) still sends every DNS lookup through the exit node, so answers come from the
+# exit country while traffic leaves locally. Clear it on every run, whatever selected it.
+TS=/opt/homebrew/bin/tailscale
+if [ -x "$TS" ] && "$TS" debug prefs 2>/dev/null | /usr/bin/grep -q '"ExitNodeID": "[^"]'; then
+  "$TS" set --exit-node= && note "cleared Tailscale exit node" || note "failed to clear Tailscale exit node"
+fi
 # When hotspot mode flips, restart tailscaled so it picks up the right proxy env
 MODE_FILE=$VAR/mode
 if [ "$(cat $MODE_FILE 2>/dev/null)" != "$MODE" ]; then

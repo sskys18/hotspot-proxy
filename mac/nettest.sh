@@ -28,6 +28,7 @@ check() { if eval "$2" >/dev/null 2>&1; then echo "PASS $1"; else echo "FAIL $1"
     check "public route in TUN" '[ "$(route -n get 1.1.1.1 | awk "/interface:/{print \$2}")" = utun199 ]'
     check "https apple.com" 'curl -fs -o /dev/null -m15 https://www.apple.com'
     check "https google.com" 'curl -fs -o /dev/null -m15 https://www.google.com'
+    check "no tailscale exit node" '! /opt/homebrew/bin/tailscale debug prefs | grep -q "\"ExitNodeID\": \"[^\"]"'
     check "dns resolves" '[ -n "$(dscacheutil -q host -a name example.com | grep address)" ]'
     check "tcp non-443 (port 80)" 'curl -fs -o /dev/null -m15 --retry 2 http://example.com'
     check "telegram reachable" 'curl -s -o /dev/null -m15 https://api.telegram.org'
@@ -49,6 +50,8 @@ check() { if eval "$2" >/dev/null 2>&1; then echo "PASS $1"; else echo "FAIL $1"
   else
     check "TUN off" '[ "$(route -n get 1.1.1.1 | awk "/interface:/{print \$2}")" != utun199 ]'
     check "https apple.com direct" 'curl -fs -o /dev/null -m15 https://www.apple.com'
+    check "https google.com direct" 'curl -fs -o /dev/null -m15 https://www.google.com'
+    check "no tailscale exit node" '! /opt/homebrew/bin/tailscale debug prefs | grep -q "\"ExitNodeID\": \"[^\"]"'
     check "tailscale oci blog" 'curl -fs -o /dev/null -m15 https://free-tier-arm-instance.tailb51c65.ts.net/'
   fi
   echo "result: $fails failure(s)"
